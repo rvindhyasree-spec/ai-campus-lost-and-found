@@ -6,12 +6,19 @@ import {
 } from "@/lib/env";
 
 export async function GET() {
-  return NextResponse.json({
-    ok: true,
-    services: {
-      supabasePublic: isSupabaseConfigured(),
-      supabaseAdmin: isSupabaseAdminConfigured(),
-      gemini: isGeminiConfigured(),
+  return NextResponse.json(
+    {
+      ok: true,
+      services: {
+        supabasePublic: isSupabaseConfigured(),
+        supabaseAdmin: isSupabaseAdminConfigured(),
+        gemini: isGeminiConfigured(),
+      },
     },
-  });
+    {
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    }
+  );
 }

@@ -417,6 +417,8 @@ export function ReportItemForm({ type }: ReportItemFormProps) {
                 <img
                   src={previewUrl}
                   alt="Uploaded item preview"
+                  loading="lazy"
+                  decoding="async"
                   className="mx-auto max-h-48 rounded-lg object-contain"
                 />
                 <p className="text-xs font-medium text-indigo-700">

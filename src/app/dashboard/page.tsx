@@ -195,10 +195,12 @@ export default async function DashboardPage() {
                       <img
                         src={item.signed_image_url}
                         alt={item.title}
+                        loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-cover"
                       />
                     ) : (
-                      <div className="flex h-full items-center justify-center text-xs text-slate-400">
+                      <div className="flex h-full items-center justify-center text-xs text-slate-600">
                         Photo unavailable
                       </div>
                     )}

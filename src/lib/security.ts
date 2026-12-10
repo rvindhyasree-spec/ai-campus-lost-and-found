@@ -4,6 +4,9 @@ import crypto from "crypto";
 const PICKUP_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PICKUP_CODE_LENGTH = 6;
 
+/**
+ * Resolves the server-side HMAC secret used to hash and verify pickup codes.
+ */
 function getPickupSecret(): string {
   const configured =
     process.env.PICKUP_CODE_SECRET?.trim() ||

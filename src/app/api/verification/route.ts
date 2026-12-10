@@ -1,17 +1,16 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { jsonError, parseJsonBody, requireApiAuth } from "@/lib/api-utils";
 import {
   PICKUP_CODE_TTL_HOURS,
   VERIFICATION_CONFIDENCE_THRESHOLD,
 } from "@/lib/constants";
-import { isSupabaseAdminConfigured, isSupabaseConfigured } from "@/lib/env";
 import {
   evaluateVerificationAnswers,
   generateVerificationQuestions,
 } from "@/lib/gemini";
 import { generatePickupCode, hashPickupCode } from "@/lib/security";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createClient } from "@/lib/supabase/server";
 import { createSignedImageUrls } from "@/lib/supabase/storage";
 import type { VerificationQuestion } from "@/lib/types";
 import { submitVerificationAnswersSchema } from "@/lib/validation";
@@ -39,21 +38,9 @@ interface MatchRow {
 }
 
 export async function GET(request: Request) {
-  if (!isSupabaseConfigured() || !isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      { error: "Supabase is not configured." },
-      { status: 503 }
-    );
-  }
-
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const auth = await requireApiAuth({ requireAdmin: true });
+  if (auth.errorResponse) return auth.errorResponse;
+  const { user } = auth;
 
   const { searchParams } = new URL(request.url);
   const parsedId = matchIdQuerySchema.safeParse(searchParams.get("matchId"));
@@ -81,12 +68,29 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const { data: itemsData } = await admin
-    .from("items")
-    .select(
-      "id, user_id, type, title, category, description, campus_zone, event_at, image_path, ai_attributes, status"
-    )
-    .in("id", [match.lost_item_id, match.found_item_id]);
+  const needsQuestionsGenerated =
+    isClaimant &&
+    !(
+      Array.isArray(match.verification_questions) &&
+      match.verification_questions.length === 3
+    ) &&
+    match.status === "pending_verification";
+
+  const [{ data: itemsData }, secretResult] = await Promise.all([
+    admin
+      .from("items")
+      .select(
+        "id, user_id, type, title, category, description, campus_zone, event_at, image_path, ai_attributes, status"
+      )
+      .in("id", [match.lost_item_id, match.found_item_id]),
+    needsQuestionsGenerated
+      ? admin
+          .from("item_secrets")
+          .select("confidential_details")
+          .eq("item_id", match.lost_item_id)
+          .single()
+      : Promise.resolve({ data: null }),
+  ]);
 
   const items = itemsData ?? [];
   const signedMap = await createSignedImageUrls(
@@ -107,11 +111,7 @@ export async function GET(request: Request) {
     ) {
       questions = match.verification_questions;
     } else if (match.status === "pending_verification" && lostItem) {
-      const { data: secretRow } = await admin
-        .from("item_secrets")
-        .select("confidential_details")
-        .eq("item_id", match.lost_item_id)
-        .single();
+      const secretRow = secretResult.data;
 
       if (secretRow?.confidential_details) {
         const generated = await generateVerificationQuestions({
@@ -179,36 +179,16 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  if (!isSupabaseConfigured() || !isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      { error: "Supabase is not configured." },
-      { status: 503 }
-    );
-  }
+  const auth = await requireApiAuth({ requireAdmin: true });
+  if (auth.errorResponse) return auth.errorResponse;
+  const { user } = auth;
 
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
-  }
-
-  const parsed = submitVerificationAnswersSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: parsed.error.issues[0]?.message || "Invalid answers." },
-      { status: 400 }
-    );
-  }
+  const parsed = await parseJsonBody(
+    request,
+    submitVerificationAnswersSchema,
+    "Invalid answers."
+  );
+  if (parsed.errorResponse) return parsed.errorResponse;
 
   const admin = createAdminClient();
   const { data: match, error: matchError } = await admin
@@ -295,14 +275,14 @@ export async function POST(request: Request) {
   const isApproved =
     verdict === "approved" && confidence >= VERIFICATION_CONFIDENCE_THRESHOLD;
 
-  await admin.from("verification_logs").insert({
+  const logEntry = {
     match_id: match.id,
     user_id: user.id,
     answers: parsed.data.answers,
     ai_result: verdict,
     confidence: Number(confidence.toFixed(3)),
     internal_explanation: internalExplanation,
-  });
+  };
 
   if (isApproved) {
     const rawPickupCode = generatePickupCode();
@@ -311,26 +291,26 @@ export async function POST(request: Request) {
       Date.now() + PICKUP_CODE_TTL_HOURS * 60 * 60 * 1000
     ).toISOString();
 
-    const { error: updateError } = await admin
-      .from("matches")
-      .update({
-        status: "approved",
-        verification_attempts: nextAttempts,
-        last_verification_confidence: Number(confidence.toFixed(3)),
-        last_verification_internal_note: internalExplanation,
-        pickup_code_hash: pickupCodeHash,
-        pickup_code_expires_at: expiresAt,
-        pickup_attempts: 0,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", match.id)
-      .eq("status", "pending_verification");
+    const [, { error: updateError }] = await Promise.all([
+      admin.from("verification_logs").insert(logEntry),
+      admin
+        .from("matches")
+        .update({
+          status: "approved",
+          verification_attempts: nextAttempts,
+          last_verification_confidence: Number(confidence.toFixed(3)),
+          last_verification_internal_note: internalExplanation,
+          pickup_code_hash: pickupCodeHash,
+          pickup_code_expires_at: expiresAt,
+          pickup_attempts: 0,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", match.id)
+        .eq("status", "pending_verification"),
+    ]);
 
     if (updateError) {
-      return NextResponse.json(
-        { error: "Failed to finalize verification approval." },
-        { status: 500 }
-      );
+      return jsonError("Failed to finalize verification approval.", 500);
     }
 
     await admin.from("notifications").insert([
@@ -366,38 +346,40 @@ export async function POST(request: Request) {
   const exhausted = nextAttempts >= match.max_verification_attempts;
   const nextStatus = exhausted ? "rejected" : "pending_verification";
 
-  await admin
-    .from("matches")
-    .update({
-      status: nextStatus,
-      verification_attempts: nextAttempts,
-      last_verification_confidence: Number(confidence.toFixed(3)),
-      last_verification_internal_note: internalExplanation,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", match.id)
-    .eq("status", "pending_verification");
-
-  if (exhausted) {
-    await admin.from("notifications").insert([
-      {
-        user_id: match.lost_user_id,
-        match_id: match.id,
-        type: "verification_rejected",
-        title: "Ownership Verification Rejected",
-        message:
-          "Ownership verification did not meet the required confidence threshold within the allowed attempts.",
-      },
-      {
-        user_id: match.found_user_id,
-        match_id: match.id,
-        type: "verification_rejected",
-        title: "Claimant Verification Did Not Pass",
-        message:
-          "The claimant did not pass private ownership verification for this match.",
-      },
-    ]);
-  }
+  await Promise.all([
+    admin.from("verification_logs").insert(logEntry),
+    admin
+      .from("matches")
+      .update({
+        status: nextStatus,
+        verification_attempts: nextAttempts,
+        last_verification_confidence: Number(confidence.toFixed(3)),
+        last_verification_internal_note: internalExplanation,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", match.id)
+      .eq("status", "pending_verification"),
+    exhausted
+      ? admin.from("notifications").insert([
+          {
+            user_id: match.lost_user_id,
+            match_id: match.id,
+            type: "verification_rejected",
+            title: "Ownership Verification Rejected",
+            message:
+              "Ownership verification did not meet the required confidence threshold within the allowed attempts.",
+          },
+          {
+            user_id: match.found_user_id,
+            match_id: match.id,
+            type: "verification_rejected",
+            title: "Claimant Verification Did Not Pass",
+            message:
+              "The claimant did not pass private ownership verification for this match.",
+          },
+        ])
+      : Promise.resolve(),
+  ]);
 
   return NextResponse.json({
     approved: false,

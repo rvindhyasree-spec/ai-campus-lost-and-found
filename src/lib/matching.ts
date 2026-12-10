@@ -214,14 +214,7 @@ export async function runMatchingForItem(
 
     createdMatchIds.push(insertedMatch.id);
 
-    // Mark open items as 'matched' (never downgrade closed items)
-    await admin
-      .from("items")
-      .update({ status: "matched", updated_at: new Date().toISOString() })
-      .in("id", [lostItem.id, foundItem.id])
-      .eq("status", "open");
-
-    // Notify both users (deduplicate if same user in solo demo, or send distinct role notices)
+    // Mark open items as 'matched' and notify both users in parallel
     const notificationsToInsert = [
       {
         user_id: lostItem.user_id,
@@ -239,7 +232,14 @@ export async function runMatchingForItem(
       },
     ];
 
-    await admin.from("notifications").insert(notificationsToInsert);
+    await Promise.all([
+      admin
+        .from("items")
+        .update({ status: "matched", updated_at: new Date().toISOString() })
+        .in("id", [lostItem.id, foundItem.id])
+        .eq("status", "open"),
+      admin.from("notifications").insert(notificationsToInsert),
+    ]);
   }
 
   return {

@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { isSupabaseAdminConfigured, isSupabaseConfigured } from "@/lib/env";
+import { jsonError, parseJsonBody, requireApiAuth } from "@/lib/api-utils";
 import { verifyPickupCodeHash } from "@/lib/security";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createClient } from "@/lib/supabase/server";
 import { pickupHandoffSchema } from "@/lib/validation";
 
 const matchIdSchema = z.string().uuid("Invalid match ID.");
@@ -12,42 +11,24 @@ export async function POST(
   request: Request,
   context: { params: Promise<{ matchId: string }> }
 ) {
-  if (!isSupabaseConfigured() || !isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      { error: "Supabase is not configured." },
-      { status: 503 }
-    );
-  }
+  const [auth, { matchId }] = await Promise.all([
+    requireApiAuth({ requireAdmin: true }),
+    context.params,
+  ]);
+  if (auth.errorResponse) return auth.errorResponse;
+  const { user } = auth;
 
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const { matchId } = await context.params;
   const parsedId = matchIdSchema.safeParse(matchId);
   if (!parsedId.success) {
-    return NextResponse.json({ error: "Invalid match ID." }, { status: 400 });
+    return jsonError("Invalid match ID.", 400);
   }
 
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
-  }
-
-  const parsed = pickupHandoffSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: parsed.error.issues[0]?.message || "Invalid pickup code format." },
-      { status: 400 }
-    );
-  }
+  const parsed = await parseJsonBody(
+    request,
+    pickupHandoffSchema,
+    "Invalid pickup code format."
+  );
+  if (parsed.errorResponse) return parsed.errorResponse;
 
   const admin = createAdminClient();
   const { data: match, error: matchError } = await admin
@@ -156,30 +137,30 @@ export async function POST(
     );
   }
 
-  // Close both related item records
-  await admin
-    .from("items")
-    .update({ status: "closed", updated_at: nowIso })
-    .in("id", [match.lost_item_id, match.found_item_id]);
-
-  // Notify both users
-  await admin.from("notifications").insert([
-    {
-      user_id: match.lost_user_id,
-      match_id: match.id,
-      type: "pickup_confirmed",
-      title: "Pickup Confirmed — Case Closed",
-      message:
-        "The finder confirmed your pickup code and completed the handoff. Both reports and the match are now closed.",
-    },
-    {
-      user_id: match.found_user_id,
-      match_id: match.id,
-      type: "pickup_confirmed",
-      title: "Handoff Completed — Thank You!",
-      message:
-        "Pickup code verified! Both item reports and this match have been marked as closed.",
-    },
+  // Close both related item records and notify both users in parallel
+  await Promise.all([
+    admin
+      .from("items")
+      .update({ status: "closed", updated_at: nowIso })
+      .in("id", [match.lost_item_id, match.found_item_id]),
+    admin.from("notifications").insert([
+      {
+        user_id: match.lost_user_id,
+        match_id: match.id,
+        type: "pickup_confirmed",
+        title: "Pickup Confirmed — Case Closed",
+        message:
+          "The finder confirmed your pickup code and completed the handoff. Both reports and the match are now closed.",
+      },
+      {
+        user_id: match.found_user_id,
+        match_id: match.id,
+        type: "pickup_confirmed",
+        title: "Handoff Completed — Thank You!",
+        message:
+          "Pickup code verified! Both item reports and this match have been marked as closed.",
+      },
+    ]),
   ]);
 
   return NextResponse.json({

@@ -1,10 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { jsonError, requireApiAuth } from "@/lib/api-utils";
 import { PICKUP_CODE_TTL_HOURS } from "@/lib/constants";
-import { isSupabaseAdminConfigured, isSupabaseConfigured } from "@/lib/env";
 import { generatePickupCode, hashPickupCode } from "@/lib/security";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createClient } from "@/lib/supabase/server";
 
 const matchIdSchema = z.string().uuid("Invalid match ID.");
 
@@ -12,26 +11,15 @@ export async function POST(
   _request: Request,
   context: { params: Promise<{ matchId: string }> }
 ) {
-  if (!isSupabaseConfigured() || !isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      { error: "Supabase is not configured." },
-      { status: 503 }
-    );
-  }
+  const [auth, { matchId }] = await Promise.all([
+    requireApiAuth({ requireAdmin: true }),
+    context.params,
+  ]);
+  if (auth.errorResponse) return auth.errorResponse;
 
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const { matchId } = await context.params;
   const parsedId = matchIdSchema.safeParse(matchId);
   if (!parsedId.success) {
-    return NextResponse.json({ error: "Invalid match ID." }, { status: 400 });
+    return jsonError("Invalid match ID.", 400);
   }
 
   const admin = createAdminClient();
@@ -42,20 +30,20 @@ export async function POST(
     .single();
 
   if (error || !match) {
-    return NextResponse.json({ error: "Match not found." }, { status: 404 });
+    return jsonError("Match not found.", 404);
   }
 
-  if (match.lost_user_id !== user.id) {
-    return NextResponse.json(
-      { error: "Only the verified owner can generate a pickup code." },
-      { status: 403 }
+  if (match.lost_user_id !== auth.user.id) {
+    return jsonError(
+      "Only the verified owner can generate a pickup code.",
+      403
     );
   }
 
   if (match.status !== "approved") {
-    return NextResponse.json(
-      { error: "Pickup codes are only available for approved matches." },
-      { status: 409 }
+    return jsonError(
+      "Pickup codes are only available for approved matches.",
+      409
     );
   }
 
@@ -77,10 +65,7 @@ export async function POST(
     .eq("status", "approved");
 
   if (updateError) {
-    return NextResponse.json(
-      { error: "Failed to regenerate pickup code." },
-      { status: 500 }
-    );
+    return jsonError("Failed to regenerate pickup code.", 500);
   }
 
   return NextResponse.json({

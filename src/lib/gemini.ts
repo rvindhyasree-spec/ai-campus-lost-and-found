@@ -13,6 +13,9 @@ import {
 const FLASH_MODEL = "gemini-3.5-flash-lite";
 const EMBEDDING_MODEL = "gemini-embedding-001";
 
+/**
+ * Instantiates a GoogleGenAI client when GEMINI_API_KEY is configured.
+ */
 function getGeminiClient(): GoogleGenAI | null {
   if (!isGeminiConfigured()) {
     return null;
@@ -20,6 +23,9 @@ function getGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY!.trim() });
 }
 
+/**
+ * Strips optional Markdown code fences and parses a JSON string from Gemini.
+ */
 function parseJsonSafely(rawText: string | undefined): unknown {
   if (!rawText) {
     throw new Error("Empty response from Gemini.");

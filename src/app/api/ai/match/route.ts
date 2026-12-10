@@ -1,45 +1,23 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { isSupabaseAdminConfigured, isSupabaseConfigured } from "@/lib/env";
+import { jsonError, parseJsonBody, requireApiAuth } from "@/lib/api-utils";
 import { runMatchingForItem } from "@/lib/matching";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createClient } from "@/lib/supabase/server";
 
 const matchRequestSchema = z.object({
   itemId: z.string().uuid("Invalid item ID."),
 });
 
 export async function POST(request: Request) {
-  if (!isSupabaseConfigured() || !isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      { error: "Supabase is not configured." },
-      { status: 503 }
-    );
-  }
+  const auth = await requireApiAuth({ requireAdmin: true });
+  if (auth.errorResponse) return auth.errorResponse;
 
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
-  }
-
-  const parsed = matchRequestSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: parsed.error.issues[0]?.message || "Invalid item ID." },
-      { status: 400 }
-    );
-  }
+  const parsed = await parseJsonBody(
+    request,
+    matchRequestSchema,
+    "Invalid item ID."
+  );
+  if (parsed.errorResponse) return parsed.errorResponse;
 
   const admin = createAdminClient();
   const { data: item, error: itemError } = await admin
@@ -49,23 +27,20 @@ export async function POST(request: Request) {
     .single();
 
   if (itemError || !item) {
-    return NextResponse.json({ error: "Item not found." }, { status: 404 });
+    return jsonError("Item not found.", 404);
   }
 
-  if (item.user_id !== user.id) {
-    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  if (item.user_id !== auth.user.id) {
+    return jsonError("Forbidden", 403);
   }
 
   try {
     const result = await runMatchingForItem(item.id);
     return NextResponse.json(result);
   } catch (err) {
-    return NextResponse.json(
-      {
-        error:
-          err instanceof Error ? err.message : "Failed to evaluate matches.",
-      },
-      { status: 500 }
+    return jsonError(
+      err instanceof Error ? err.message : "Failed to evaluate matches.",
+      500
     );
   }
 }

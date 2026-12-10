@@ -284,6 +284,8 @@ export function VerificationClient({ matchId }: VerificationClientProps) {
                 <img
                   src={item.signed_image_url}
                   alt={item.title}
+                  loading="lazy"
+                  decoding="async"
                   className="h-full w-full object-cover"
                 />
               ) : (

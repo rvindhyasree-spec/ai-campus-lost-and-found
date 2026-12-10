@@ -1,12 +1,11 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { jsonError, requireApiAuth } from "@/lib/api-utils";
 import { CAMPUS_ZONES, ITEM_CATEGORIES } from "@/lib/constants";
-import { isSupabaseAdminConfigured, isSupabaseConfigured } from "@/lib/env";
 import { analyzeItemImage, generateItemEmbedding } from "@/lib/gemini";
 import { runMatchingForItem, type RunMatchingResult } from "@/lib/matching";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { createClient } from "@/lib/supabase/server";
 import { createSignedImageUrls } from "@/lib/supabase/storage";
 import { reportItemSchema, validateImageFile } from "@/lib/validation";
 
@@ -25,21 +24,9 @@ const browseQuerySchema = z.object({
 });
 
 export async function GET(request: Request) {
-  if (!isSupabaseConfigured()) {
-    return NextResponse.json(
-      { error: "Supabase is not configured." },
-      { status: 503 }
-    );
-  }
-
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const auth = await requireApiAuth();
+  if (auth.errorResponse) return auth.errorResponse;
+  const { user, supabase } = auth;
 
   const { searchParams } = new URL(request.url);
   const parsedQuery = browseQuerySchema.safeParse({
@@ -114,24 +101,9 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  if (!isSupabaseConfigured() || !isSupabaseAdminConfigured()) {
-    return NextResponse.json(
-      {
-        error:
-          "Supabase credentials are missing. Configure .env.local to submit reports.",
-      },
-      { status: 503 }
-    );
-  }
-
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const auth = await requireApiAuth({ requireAdmin: true });
+  if (auth.errorResponse) return auth.errorResponse;
+  const { user } = auth;
 
   let formData: FormData;
   try {
@@ -179,29 +151,24 @@ export async function POST(request: Request) {
   const imagePath = `${user.id}/${itemId}.${ext}`;
   const imageBuffer = Buffer.from(await imageFile.arrayBuffer());
 
-  // 1. Upload photograph to private Supabase Storage bucket
-  const { error: uploadError } = await admin.storage
-    .from("item-images")
-    .upload(imagePath, imageBuffer, {
+  // 1 & 2. Upload photograph to private Storage and run Gemini image analysis in parallel
+  const [{ error: uploadError }, imageAnalysis] = await Promise.all([
+    admin.storage.from("item-images").upload(imagePath, imageBuffer, {
       contentType: imageFile.type,
       upsert: false,
-    });
+    }),
+    analyzeItemImage({
+      imageBuffer,
+      mimeType: imageFile.type,
+      title: parsed.data.title,
+      category: parsed.data.category,
+      description: parsed.data.description,
+    }),
+  ]);
 
   if (uploadError) {
-    return NextResponse.json(
-      { error: `Image upload failed: ${uploadError.message}` },
-      { status: 500 }
-    );
+    return jsonError(`Image upload failed: ${uploadError.message}`, 500);
   }
-
-  // 2. Analyze photograph with Gemini using ONLY non-confidential data
-  const imageAnalysis = await analyzeItemImage({
-    imageBuffer,
-    mimeType: imageFile.type,
-    title: parsed.data.title,
-    category: parsed.data.category,
-    description: parsed.data.description,
-  });
 
   // 3. Generate 1536-dim embedding from non-confidential data + AI attributes
   const embeddingResult = await generateItemEmbedding({
